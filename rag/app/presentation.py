@@ -16,43 +16,71 @@
 
 import copy
 import re
+import os
+import tempfile
 from io import BytesIO
 
 from PIL import Image
 
-from api.db import LLMType
-from api.db.services.llm_service import LLMBundle
-from deepdoc.parser.pdf_parser import VisionParser
-from rag.nlp import tokenize, is_english
+from rag.nlp import tokenize
 from rag.nlp import rag_tokenizer
 from deepdoc.parser import PdfParser, PptParser, PlainParser
 from PyPDF2 import PdfReader as pdf2_read
+from rag.utils.mineru_parse import MinerUPdf
 
 
 class Ppt(PptParser):
     def __call__(self, fnm, from_page, to_page, callback=None):
-        txts = super().__call__(fnm, from_page, to_page)
+        txts = super().__call__(fnm, from_page, to_page, callback)
 
-        callback(0.5, "Text extraction finished.")
-        import aspose.slides as slides
-        import aspose.pydrawing as drawing
-        imgs = []
-        with slides.Presentation(BytesIO(fnm)) as presentation:
-            for i, slide in enumerate(presentation.slides[from_page: to_page]):
-                try:
-                    with BytesIO() as buffered:
-                        slide.get_thumbnail(
-                            0.5, 0.5).save(
-                            buffered, drawing.imaging.ImageFormat.jpeg)
-                        buffered.seek(0)
-                        imgs.append(Image.open(buffered).copy())
-                except RuntimeError as e:
-                    raise RuntimeError(f'ppt parse error at page {i+1}, original error: {str(e)}') from e
-        assert len(imgs) == len(
-            txts), "Slides text and image do not match: {} vs. {}".format(len(imgs), len(txts))
-        callback(0.9, "Image extraction finished")
-        self.is_english = is_english(txts)
-        return [(txts[i], imgs[i]) for i in range(len(txts))]
+        if callback:
+            callback(0.5, "Text extraction finished.")
+
+        try:
+            import subprocess
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                # 写入临时文件
+                ppt_stream = self._sanitize_input(fnm)
+                ppt_path = os.path.join(tmp_dir, "temp.pptx")
+                with open(ppt_path, 'wb') as f:
+                    f.write(ppt_stream.getvalue())
+
+                # 调用LibreOffice转换
+                output_dir = os.path.join(tmp_dir, "images")
+                os.makedirs(output_dir, exist_ok=True)
+
+                cmd = [
+                    'libreoffice', '--headless', '--convert-to', 'jpg',
+                    '--outdir', output_dir, ppt_path
+                ]
+                subprocess.run(cmd, check=True, capture_output=True)
+
+                # 加载图片并处理异常
+                imgs = []
+                img_files = sorted(
+                    [f for f in os.listdir(output_dir) if f.endswith('.jpg')],
+                    key=lambda x: int(x.split('_')[-1].split('.')[0])
+                )
+
+                for i in range(len(txts)):
+                    try:
+                        if i < len(img_files):
+                            img_path = os.path.join(output_dir, img_files[i])
+                            img = Image.open(img_path)
+                            imgs.append(img if img else Image.new('RGB', (800, 600), 'white'))
+                        else:
+                            imgs.append(Image.new('RGB', (800, 600), 'white'))
+                    except Exception:
+                        imgs.append(Image.new('RGB', (800, 600), 'white'))
+
+                if callback:
+                    callback(0.9, "Image extraction finished")
+
+                return list(zip(txts, imgs))
+
+        except Exception as e:
+            return [(txt, Image.new('RGB', (800, 600), 'white')) for txt in txts]
 
 
 class Pdf(PdfParser):
@@ -99,14 +127,12 @@ class PlainPdf(PlainParser):
 
 
 def chunk(filename, binary=None, from_page=0, to_page=100000,
-          lang="Chinese", callback=None, parser_config=None, **kwargs):
+          lang="Chinese", callback=None, **kwargs):
     """
     The supported file formats are pdf, pptx.
     Every page will be treated as a chunk. And the thumbnail of every page will be stored.
     PPT file will be parsed by using this method automatically, setting-up for every PPT file is not necessary.
     """
-    if parser_config is None:
-        parser_config = {}
     eng = lang.lower() == "english"
     doc = {
         "docnm_kwd": filename,
@@ -121,7 +147,6 @@ def chunk(filename, binary=None, from_page=0, to_page=100000,
             d = copy.deepcopy(doc)
             pn += from_page
             d["image"] = img
-            d["doc_type_kwd"] = "image"
             d["page_num_int"] = [pn + 1]
             d["top_int"] = [0]
             d["position_int"] = [(pn + 1, 0, img.size[0], 0, img.size[1])]
@@ -129,21 +154,14 @@ def chunk(filename, binary=None, from_page=0, to_page=100000,
             res.append(d)
         return res
     elif re.search(r"\.pdf$", filename, re.IGNORECASE):
-        layout_recognizer = parser_config.get("layout_recognize", "DeepDOC")
-        if layout_recognizer == "DeepDOC":
-            pdf_parser = Pdf()
-            sections = pdf_parser(filename, binary, from_page=from_page, to_page=to_page, callback=callback)
-        elif layout_recognizer == "Plain Text":
+        if kwargs.get("parser_config", {}).get("layout_recognize", "DeepDOC") == "Plain Text":
             pdf_parser = PlainParser()
-            sections, _ = pdf_parser(filename, binary, from_page=from_page, to_page=to_page, callback=callback)
+        elif kwargs.get("parser_config", {}).get("layout_recognize", "DeepDOC") == "MinerU":
+            pdf_parser = MinerUPdf()
         else:
-            vision_model = LLMBundle(kwargs["tenant_id"], LLMType.IMAGE2TEXT, llm_name=layout_recognizer, lang=lang)
-            pdf_parser = VisionParser(vision_model=vision_model, **kwargs)
-            sections, _ = pdf_parser(filename if not binary else binary, from_page=from_page, to_page=to_page,
-                                      callback=callback)
-
-        callback(0.8, "Finish parsing.")
-        for pn, (txt, img) in enumerate(sections):
+            pdf_parser = Pdf()
+        for pn, (txt, img) in enumerate(pdf_parser(filename, binary,
+                                                   from_page=from_page, to_page=to_page, callback=callback)):
             d = copy.deepcopy(doc)
             pn += from_page
             if img:
