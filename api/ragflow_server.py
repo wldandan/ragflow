@@ -17,6 +17,12 @@
 # from beartype import BeartypeConf
 # from beartype.claw import beartype_all  # <-- you didn't sign up for this
 # beartype_all(conf=BeartypeConf(violation_type=UserWarning))    # <-- emit warnings from all code
+import os
+import sys
+current_dir = os.path.dirname(os.path.abspath(__file__))
+project_root = os.path.dirname(current_dir)  
+if project_root not in sys.path:
+    sys.path.append(project_root)
 
 from api.utils.log_utils import init_root_logger
 from plugin import GlobalPluginManager

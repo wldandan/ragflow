@@ -20,6 +20,12 @@ import random
 import sys
 import threading
 import time
+import os
+current_file_path = os.path.abspath(__file__)
+project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_file_path)))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+
 
 from api.utils.api_utils import timeout, is_strong_enough
 from api.utils.log_utils import init_root_logger, get_project_base_directory

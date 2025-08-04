@@ -13,7 +13,7 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 #
-
+import os
 import logging
 import re
 from functools import reduce
@@ -31,7 +31,9 @@ from api.db.services.llm_service import LLMBundle
 from deepdoc.parser import DocxParser, ExcelParser, HtmlParser, JsonParser, MarkdownParser, PdfParser, TxtParser
 from deepdoc.parser.figure_parser import VisionFigureParser, vision_figure_parser_figure_data_wrapper
 from deepdoc.parser.pdf_parser import PlainParser, VisionParser
-from rag.nlp import concat_img, find_codec, naive_merge, naive_merge_with_images, naive_merge_docx, rag_tokenizer, tokenize_chunks, tokenize_chunks_with_images, tokenize_table
+from rag.nlp import concat_img, find_codec, naive_merge, naive_merge_docx, rag_tokenizer, tokenize_chunks, tokenize_chunks, tokenize_table
+from rag.utils import num_tokens_from_string
+from rag.utils.mineru_parse import MinerUPdf
 
 
 class Docx(DocxParser):
@@ -59,9 +61,6 @@ class Docx(DocxParser):
         except InvalidImageStreamError:
             logging.info("The recognized image stream appears to be corrupted. Skipping image.")
             return None
-        except UnicodeDecodeError:
-            logging.info("The recognized image stream appears to be corrupted. Skipping image.")
-            return None
         try:
             image = Image.open(BytesIO(image_blob)).convert('RGB')
             return image
@@ -76,15 +75,15 @@ class Docx(DocxParser):
         """Get the hierarchical title structure before the table"""
         import re
         from docx.text.paragraph import Paragraph
-
+        
         titles = []
         blocks = []
-
+        
         # Get document name from filename parameter
         doc_name = re.sub(r"\.[a-zA-Z]+$", "", filename)
         if not doc_name:
             doc_name = "Untitled Document"
-
+            
         # Collect all document blocks while maintaining document order
         try:
             # Iterate through all paragraphs and tables in document order
@@ -97,7 +96,7 @@ class Docx(DocxParser):
         except Exception as e:
             logging.error(f"Error collecting blocks: {e}")
             return ""
-
+            
         # Find the target table position
         target_table_pos = -1
         table_count = 0
@@ -107,21 +106,21 @@ class Docx(DocxParser):
                     target_table_pos = pos
                     break
                 table_count += 1
-
+                
         if target_table_pos == -1:
             return ""  # Target table not found
-
+            
         # Find the nearest heading paragraph in reverse order
         nearest_title = None
         for i in range(len(blocks)-1, -1, -1):
             block_type, pos, block = blocks[i]
             if pos >= target_table_pos:  # Skip blocks after the table
                 continue
-
+                
             if block_type != 'p':
                 continue
-
-            if block.style and block.style.name and re.search(r"Heading\s*(\d+)", block.style.name, re.I):
+                
+            if block.style and re.search(r"Heading\s*(\d+)", block.style.name, re.I):
                 try:
                     level_match = re.search(r"(\d+)", block.style.name)
                     if level_match:
@@ -133,12 +132,12 @@ class Docx(DocxParser):
                                 break
                 except Exception as e:
                     logging.error(f"Error parsing heading level: {e}")
-
+        
         if nearest_title:
             # Add current title
             titles.append(nearest_title)
             current_level = nearest_title[0]
-
+            
             # Find all parent headings, allowing cross-level search
             while current_level > 1:
                 found = False
@@ -146,17 +145,17 @@ class Docx(DocxParser):
                     block_type, pos, block = blocks[i]
                     if pos >= target_table_pos:  # Skip blocks after the table
                         continue
-
+                        
                     if block_type != 'p':
                         continue
-
+                        
                     if block.style and re.search(r"Heading\s*(\d+)", block.style.name, re.I):
                         try:
                             level_match = re.search(r"(\d+)", block.style.name)
                             if level_match:
                                 level = int(level_match.group(1))
                                 # Find any heading with a higher level
-                                if level < current_level:
+                                if level < current_level:  
                                     title_text = block.text.strip()
                                     if title_text:  # Avoid empty titles
                                         titles.append((level, title_text))
@@ -165,16 +164,16 @@ class Docx(DocxParser):
                                         break
                         except Exception as e:
                             logging.error(f"Error parsing parent heading: {e}")
-
+                            
                 if not found:  # Break if no parent heading is found
                     break
-
+            
             # Sort by level (ascending, from highest to lowest)
             titles.sort(key=lambda x: x[0])
             # Organize titles (from highest to lowest)
             hierarchy = [doc_name] + [t[1] for t in titles]
             return " > ".join(hierarchy)
-
+            
         return ""
 
     def __call__(self, filename, binary=None, from_page=0, to_page=100000):
@@ -289,70 +288,29 @@ class Pdf(PdfParser):
 
 
 class Markdown(MarkdownParser):
-    def get_picture_urls(self, sections):
-        if not sections:
-            return []
-        if isinstance(sections, type("")):
-            text = sections
-        elif isinstance(sections[0], type("")):
-            text = sections[0]
-        else:
-            return []
-
-        from bs4 import BeautifulSoup
-        html_content = markdown(text)
-        soup = BeautifulSoup(html_content, 'html.parser')
-        html_images = [img.get('src') for img in soup.find_all('img') if img.get('src')]
-        return html_images
-
-    def get_pictures(self, text):
-        """Download and open all images from markdown text."""
-        import requests
-        image_urls = self.get_picture_urls(text)
-        images = []
-        # Find all image URLs in text
-        for url in image_urls:
-            try:
-                # check if the url is a local file or a remote URL
-                if url.startswith(('http://', 'https://')):
-                    # For remote URLs, download the image
-                    response = requests.get(url, stream=True, timeout=30)
-                    if response.status_code == 200 and response.headers['Content-Type'].startswith('image/'):
-                        img = Image.open(BytesIO(response.content)).convert('RGB')
-                        images.append(img)
-                else:
-                    # For local file paths, open the image directly
-                    from pathlib import Path
-                    local_path = Path(url)
-                    if not local_path.exists():
-                        logging.warning(f"Local image file not found: {url}")
-                        continue
-                    img = Image.open(url).convert('RGB')
-                    images.append(img)
-            except Exception as e:
-                logging.error(f"Failed to download/open image from {url}: {e}")
-                continue
-
-        return images if images else None
-
-    def __call__(self, filename, binary=None, separate_tables=True):
+    def __call__(self, filename, binary=None):
         if binary:
             encoding = find_codec(binary)
             txt = binary.decode(encoding, errors="ignore")
         else:
             with open(filename, "r") as f:
                 txt = f.read()
-        remainder, tables = self.extract_tables_and_remainder(f'{txt}\n', separate_tables=separate_tables)
+        remainder, tables = self.extract_tables_and_remainder(f'{txt}\n')
         sections = []
         tbls = []
         for sec in remainder.split("\n"):
-            if sec.strip().find("#") == 0:
-                sections.append((sec, ""))
-            elif sections and sections[-1][0].strip().find("#") == 0:
-                sec_, _ = sections.pop(-1)
-                sections.append((sec_ + "\n" + sec, ""))
+            if num_tokens_from_string(sec) > 3 * self.chunk_token_num:
+                sections.append((sec[:int(len(sec) / 2)], ""))
+                sections.append((sec[int(len(sec) / 2):], ""))
             else:
-                sections.append((sec, ""))
+                if sec.strip().find("#") == 0:
+                    sections.append((sec, ""))
+                elif sections and sections[-1][0].strip().find("#") == 0:
+                    sec_, _ = sections.pop(-1)
+                    sections.append((sec_ + "\n" + sec, ""))
+                else:
+                    sections.append((sec, ""))
+
         for table in tables:
             tbls.append(((None, markdown(table, extensions=['markdown.extensions.tables'])), ""))
         return sections, tbls
@@ -378,7 +336,6 @@ def chunk(filename, binary=None, from_page=0, to_page=100000,
     doc["title_sm_tks"] = rag_tokenizer.fine_grained_tokenize(doc["title_tks"])
     res = []
     pdf_parser = None
-    section_images = None
     if re.search(r"\.docx$", filename, re.IGNORECASE):
         callback(0.1, "Start to parse.")
 
@@ -412,7 +369,7 @@ def chunk(filename, binary=None, from_page=0, to_page=100000,
         if kwargs.get("section_only", False):
             return chunks
 
-        res.extend(tokenize_chunks_with_images(chunks, doc, is_english, images))
+        res.extend(tokenize_chunks_docx(chunks, doc, is_english, images))
         logging.info("naive_merge({}): {}".format(filename, timer() - st))
         return res
 
@@ -446,7 +403,11 @@ def chunk(filename, binary=None, from_page=0, to_page=100000,
 
             res = tokenize_table(tables, doc, is_english)
             callback(0.8, "Finish parsing.")
-
+        elif layout_recognizer == "MinerU":
+            pdf_parser = MinerUPdf()
+            sections, tables = pdf_parser(filename if not binary else binary, from_page=from_page, to_page=to_page,
+                                          callback=callback)
+            callback(0.8, "Finish parsing.")
         else:
             if layout_recognizer == "Plain Text":
                 pdf_parser = PlainParser()
@@ -476,20 +437,7 @@ def chunk(filename, binary=None, from_page=0, to_page=100000,
 
     elif re.search(r"\.(md|markdown)$", filename, re.IGNORECASE):
         callback(0.1, "Start to parse.")
-        markdown_parser = Markdown(int(parser_config.get("chunk_token_num", 128)))
-        sections, tables = markdown_parser(filename, binary, separate_tables=False)
-
-        # Process images for each section
-        section_images = []
-        for section_text, _ in sections:
-            images = markdown_parser.get_pictures(section_text) if section_text else None
-            if images:
-                # If multiple images found, combine them using concat_img
-                combined_image = reduce(concat_img, images) if len(images) > 1 else images[0]
-                section_images.append(combined_image)
-            else:
-                section_images.append(None)
-
+        sections, tables = Markdown(int(parser_config.get("chunk_token_num", 128)))(filename, binary)
         res = tokenize_table(tables, doc, is_english)
         callback(0.8, "Finish parsing.")
 
@@ -524,30 +472,14 @@ def chunk(filename, binary=None, from_page=0, to_page=100000,
             "file type not supported yet(pdf, xlsx, doc, docx, txt supported)")
 
     st = timer()
-    if section_images:
-        # if all images are None, set section_images to None
-        if all(image is None for image in section_images):
-            section_images = None
+    chunks = naive_merge(
+        sections, int(parser_config.get(
+            "chunk_token_num", 128)), parser_config.get(
+            "delimiter", "\n!?。；！？"))
+    if kwargs.get("section_only", False):
+        return chunks
 
-    if section_images:
-        chunks, images = naive_merge_with_images(sections, section_images,
-                                        int(parser_config.get(
-                                            "chunk_token_num", 128)), parser_config.get(
-                                            "delimiter", "\n!?。；！？"))
-        if kwargs.get("section_only", False):
-            return chunks
-
-        res.extend(tokenize_chunks_with_images(chunks, doc, is_english, images))
-    else:
-        chunks = naive_merge(
-            sections, int(parser_config.get(
-                "chunk_token_num", 128)), parser_config.get(
-                "delimiter", "\n!?。；！？"))
-        if kwargs.get("section_only", False):
-            return chunks
-
-        res.extend(tokenize_chunks(chunks, doc, is_english, pdf_parser))
-
+    res.extend(tokenize_chunks(chunks, doc, is_english, pdf_parser))
     logging.info("naive_merge({}): {}".format(filename, timer() - st))
     return res
 

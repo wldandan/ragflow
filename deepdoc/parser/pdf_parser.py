@@ -23,6 +23,7 @@ import threading
 from copy import deepcopy
 from io import BytesIO
 from timeit import default_timer as timer
+from typing import Union
 
 import numpy as np
 import pdfplumber
@@ -61,7 +62,7 @@ class RAGFlowPdfParser:
 
         self.ocr = OCR()
         self.parallel_limiter = None
-        if PARALLEL_DEVICES > 1:
+        if PARALLEL_DEVICES is not None and PARALLEL_DEVICES > 1:
             self.parallel_limiter = [trio.CapacityLimiter(1) for _ in range(PARALLEL_DEVICES)]
 
         if hasattr(self, "model_speciess"):
@@ -99,6 +100,25 @@ class RAGFlowPdfParser:
 
     def __height(self, c):
         return c["bottom"] - c["top"]
+
+    def _sanitize_input(self, fnm: Union[str, bytes]) -> BytesIO:
+        """统一处理输入，确保返回安全的BytesIO对象"""
+        try:
+            if isinstance(fnm, str):
+                # 处理文件路径：移除空字节并标准化路径
+                sanitized_path = fnm.replace('\x00', '')
+                sanitized_path = os.path.normpath(sanitized_path)
+                with open(sanitized_path, 'rb') as f:
+                    return BytesIO(f.read())
+            elif isinstance(fnm, bytes):
+                return BytesIO(fnm)
+            elif hasattr(fnm, 'read'):  # 支持文件类对象
+                return BytesIO(fnm.read())
+            else:
+                raise ValueError("Unsupported input type")
+        except Exception as e:
+            logging.error(f"Input sanitization failed: {str(e)}")
+            raise RuntimeError("Failed to process input file") from e
 
     def _x_dis(self, a, b):
         return min(abs(a["x1"] - b["x0"]), abs(a["x0"] - b["x1"]),
@@ -180,13 +200,13 @@ class RAGFlowPdfParser:
         return fea
 
     @staticmethod
-    def sort_X_by_page(arr, threshold):
+    def sort_X_by_page(arr, threashold):
         # sort using y1 first and then x1
         arr = sorted(arr, key=lambda r: (r["page_number"], r["x0"], r["top"]))
         for i in range(len(arr) - 1):
             for j in range(i, -1, -1):
                 # restore the order using th
-                if abs(arr[j + 1]["x0"] - arr[j]["x0"]) < threshold \
+                if abs(arr[j + 1]["x0"] - arr[j]["x0"]) < threashold \
                         and arr[j + 1]["top"] < arr[j]["top"] \
                         and arr[j + 1]["page_number"] == arr[j]["page_number"]:
                     tmp = arr[j]
@@ -264,13 +284,13 @@ class RAGFlowPdfParser:
         for b in self.boxes:
             if b.get("layout_type", "") != "table":
                 continue
-            ii = Recognizer.find_overlapped_with_threshold(b, rows, thr=0.3)
+            ii = Recognizer.find_overlapped_with_threashold(b, rows, thr=0.3)
             if ii is not None:
                 b["R"] = ii
                 b["R_top"] = rows[ii]["top"]
                 b["R_bott"] = rows[ii]["bottom"]
 
-            ii = Recognizer.find_overlapped_with_threshold(
+            ii = Recognizer.find_overlapped_with_threashold(
                 b, headers, thr=0.3)
             if ii is not None:
                 b["H_top"] = headers[ii]["top"]
@@ -285,7 +305,7 @@ class RAGFlowPdfParser:
                 b["C_left"] = clmns[ii]["x0"]
                 b["C_right"] = clmns[ii]["x1"]
 
-            ii = Recognizer.find_overlapped_with_threshold(b, spans, thr=0.3)
+            ii = Recognizer.find_overlapped_with_threashold(b, spans, thr=0.3)
             if ii is not None:
                 b["H_top"] = spans[ii]["top"]
                 b["H_bott"] = spans[ii]["bottom"]
@@ -307,13 +327,13 @@ class RAGFlowPdfParser:
             [{"x0": b[0][0] / ZM, "x1": b[1][0] / ZM,
               "top": b[0][1] / ZM, "text": "", "txt": t,
               "bottom": b[-1][1] / ZM,
-              "chars": [],
               "page_number": pagenum} for b, t in bxs if b[0][0] <= b[1][0] and b[0][1] <= b[-1][1]],
-            self.mean_height[pagenum-1] / 3
+            self.mean_height[-1] / 3
         )
 
         # merge chars in the same rect
-        for c in chars:
+        for c in Recognizer.sort_Y_firstly(
+                chars, self.mean_height[pagenum - 1] // 4):
             ii = Recognizer.find_overlapped(c, bxs)
             if ii is None:
                 self.lefted_chars.append(c)
@@ -323,20 +343,11 @@ class RAGFlowPdfParser:
             if abs(ch - bh) / max(ch, bh) >= 0.7 and c["text"] != ' ':
                 self.lefted_chars.append(c)
                 continue
-            bxs[ii]["chars"].append(c)
-
-        for b in bxs:
-            if not b["chars"]:
-                del b["chars"]
-                continue
-            m_ht = np.mean([c["height"] for c in b["chars"]])
-            for c in Recognizer.sort_Y_firstly(b["chars"], m_ht):
-                if c["text"] == " " and b["text"]:
-                    if re.match(r"[0-9a-zA-Zа-яА-Я,.?;:!%%]", b["text"][-1]):
-                        b["text"] += " "
-                else:
-                    b["text"] += c["text"]
-            del b["chars"]
+            if c["text"] == " " and bxs[ii]["text"]:
+                if re.match(r"[0-9a-zA-Zа-яА-Я,.?;:!%%]", bxs[ii]["text"][-1]):
+                    bxs[ii]["text"] += " "
+            else:
+                bxs[ii]["text"] += c["text"]
 
         logging.info(f"__ocr sorting {len(chars)} chars cost {timer() - start}s")
         start = timer()
@@ -355,8 +366,8 @@ class RAGFlowPdfParser:
             del boxes_to_reg[i]["box_image"]
         logging.info(f"__ocr recognize {len(bxs)} boxes cost {timer() - start}s")
         bxs = [b for b in bxs if b["text"]]
-        if self.mean_height[pagenum-1] == 0:
-            self.mean_height[pagenum-1] = np.median([b["bottom"] - b["top"]
+        if self.mean_height[-1] == 0:
+            self.mean_height[-1] = np.median([b["bottom"] - b["top"]
                                               for b in bxs])
         self.boxes.append(bxs)
 
@@ -479,9 +490,6 @@ class RAGFlowPdfParser:
         self.boxes = bxs
 
     def _concat_downward(self, concat_between_pages=True):
-        self.boxes = Recognizer.sort_Y_firstly(self.boxes, 0)
-        return
-
         # count boxes in the same row as a feature
         for i in range(len(self.boxes)):
             mh = self.mean_height[self.boxes[i]["page_number"] - 1]
@@ -1018,7 +1026,7 @@ class RAGFlowPdfParser:
             with sys.modules[LOCK_KEY_pdfplumber]:
                 with (pdfplumber.open(fnm) if isinstance(fnm, str) else pdfplumber.open(BytesIO(fnm))) as pdf:
                     self.pdf = pdf
-                    self.page_images = [p.to_image(resolution=72 * zoomin, antialias=True).annotated for i, p in
+                    self.page_images = [p.to_image(resolution=72 * zoomin).annotated for i, p in
                                         enumerate(self.pdf.pages[page_from:page_to])]
 
                     try:
@@ -1129,18 +1137,30 @@ class RAGFlowPdfParser:
             self.__images__(fnm, zoomin * 3, page_from, page_to, callback)
 
     def __call__(self, fnm, need_image=True, zoomin=3, return_html=False):
-        self.__images__(fnm, zoomin)
-        self._layouts_rec(zoomin)
-        self._table_transformer_job(zoomin)
-        self._text_merge()
-        self._concat_downward()
-        self._filter_forpages()
-        tbls = self._extract_table_figure(
-            need_image, zoomin, return_html, False)
-        return self.__filterout_scraps(deepcopy(self.boxes), zoomin), tbls
+        try:
+            # 统一输入处理
+            pdf_stream = self._sanitize_input(fnm)
 
-    @staticmethod
-    def remove_tag(txt):
+            mineru_url = os.getenv('MINERU_URL')
+            if mineru_url:
+                from rag.utils.pdf_to_txts import convert_pdf_to_txts
+                txts = convert_pdf_to_txts(pdf_stream)
+                return txts, []
+            else:
+                self.__images__(fnm, zoomin)
+                self._layouts_rec(zoomin)
+                self._table_transformer_job(zoomin)
+                self._text_merge()
+                self._concat_downward()
+                self._filter_forpages()
+                tbls = self._extract_table_figure(
+                    need_image, zoomin, return_html, False)
+                return self.__filterout_scraps(deepcopy(self.boxes), zoomin), tbls
+        except Exception as e:
+            logging.critical(f"PDF processing failed: {str(e)}")
+            raise RuntimeError(f"PDF parsing error: {str(e)}") from e
+
+    def remove_tag(self, txt):
         return re.sub(r"@@[\t0-9.-]+?##", "", txt)
 
     def crop(self, text, ZM=3, need_position=False):
